@@ -21,6 +21,9 @@ PRESETS = [
     ("chaos", "sum(20*sin((i+1)*x - (4-i)*t) for i in range(3))"),
     ("beat", "50*sin(x*0.7 - 4*t) * abs(sin(t*0.5))"),
     ("freq mod", "50*sin(x - 4*t + 10*sin(x*0.3 - 2*t))"),
+    ("z warp", "50*sin(x - 4*t + z*0.2)"),
+    ("z morph", "40*sin(x - 4*t) * (1 + 0.01*z) + 30*cos(x*2 + 3*t)"),
+    ("z orbit", "50*sin(x - 4*t) * cos(z*0.02) + 40*cos(x*2 + 5*t) * sin(z*0.02)"),
 ]
 from kivy.app import App
 from kivy.clock import Clock
@@ -162,6 +165,7 @@ class GraphWidget(Widget):
         self.beats_per_measure = 4
         self.dot_xs = np.linspace(CART_X_MIN, CART_X_MAX, 8)
         self.user_params = {}
+        self.z_value = 0.0
         Clock.schedule_interval(self._update, 1/60.0)
 
     def _pad(self):
@@ -196,17 +200,18 @@ class GraphWidget(Widget):
                 if c.name not in ctx:
                     ctx[c.name] = ctx.get(f"C{c.id}")
         ctx.update(self.user_params)
+        ctx["z"] = self.z_value
         return ctx
 
     def _scan_params(self):
         names = set()
         for c in self.curves:
             for token in re.findall(r'\b[a-zA-Z_]\w*\b', c.expr):
-                if token not in safe and token not in ('x', 't', 'C'):
+                if token not in safe and token not in ('x', 't', 'z', 'C'):
                     names.add(token)
         for c in self.curves:
             for token in re.findall(r'\b[a-zA-Z_]\w*\b', c.name):
-                if token not in safe and token not in ('x', 't', 'C'):
+                if token not in safe and token not in ('x', 't', 'z', 'C'):
                     names.add(token)
         for n in names:
             if n not in self.user_params:
@@ -422,6 +427,15 @@ class MainScreen(BoxLayout):
         map_box.add_widget(self.map_spinner)
         right.add_widget(map_box)
 
+        z_box = BoxLayout(size_hint_y=None, height=36)
+        z_box.add_widget(Label(text="Z:", color=NEON_PINK, bold=True, size_hint_x=0.08))
+        self.z_slider = Slider(min=-64, max=64, value=0, **sl_style)
+        self.z_slider.bind(value=self._on_z_change)
+        z_box.add_widget(self.z_slider)
+        self.z_label = Label(text="0.0", color=TEXT_COLOR, size_hint_x=0.12)
+        z_box.add_widget(self.z_label)
+        right.add_widget(z_box)
+
         ctl = BoxLayout(size_hint_y=None, height=40, spacing=6)
         gen_btn = Button(text="GENERATE", background_normal="", background_color=(0.1,0.3,0.5,1),
                          color=NEON_CYAN, bold=True)
@@ -592,8 +606,13 @@ class MainScreen(BoxLayout):
         except: pass
 
     def _beats_changed(self, spinner, text):
-        try: self.graph.beats_per_measure = int(text); self.schedule_generate()
+        try: v = int(text); self.graph.beats_per_measure = max(1, v); self.schedule_generate()
         except: pass
+
+    def _on_z_change(self, inst, value):
+        self.graph.z_value = value
+        self.z_label.text = f"{value:.1f}"
+        self.schedule_generate()
 
     def toggle_polar(self, *_):
         self.graph.is_polar = not self.graph.is_polar
