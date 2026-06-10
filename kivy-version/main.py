@@ -1,8 +1,27 @@
 # Curve -> Note Arranger (Cyberpunk Kivy)
 # Plot math functions, generate MIDI note sequences from curves
-import re, math, random, csv, os
+import re, math, random, csv, os, threading, time
 from datetime import datetime
 import numpy as np
+
+PRESETS = [
+    ("sine wave", "50*sin(x - 4*t)"),
+    ("cosine wave", "50*cos(x - 3*t)"),
+    ("sine + cos", "50*sin(x*0.5) + 40*cos(t*2)"),
+    ("ramp up", "(x - (-32)) / (32 - (-32)) * 127 - 64"),
+    ("ramp down", "127 - ((x - (-32)) / (32 - (-32)) * 127 - 64)"),
+    ("square", "64 if sin(x*0.5) > 0 else -64"),
+    ("triangle", "abs((x % 32) - 16) * 4 - 32"),
+    ("sawtooth", "(x % 16) * 4 - 32"),
+    ("noise", "random.uniform(-64, 64)"),
+    ("envelope", "exp(-abs(x)/8) * 64"),
+    ("damped sin", "50*sin(x - 4*t) * exp(-abs(x)/12)"),
+    ("sin * cos", "40*sin(x)*cos(t)"),
+    ("modulated", "50*sin(x - 4*t) + 30*sin(x*2 + 3*t)"),
+    ("chaos", "sum(20*sin((i+1)*x - (4-i)*t) for i in range(3))"),
+    ("beat", "50*sin(x*0.7 - 4*t) * abs(sin(t*0.5))"),
+    ("freq mod", "50*sin(x - 4*t + 10*sin(x*0.3 - 2*t))"),
+]
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.window import Window
@@ -79,13 +98,14 @@ def preprocess_expr(expr, curves):
 
 class Curve:
     _next_id = 0
-    def __init__(self, expr, color=None, name=None):
+    def __init__(self, expr, color=None, name=None, channel=0):
         self.id = Curve._next_id
         Curve._next_id += 1
         self.expr = expr
         self.color = tuple(color) if color is not None else tuple(get_random_color())
         self.phase_offset = random.random() * 0.5
         self.name = name if (name and isinstance(name, str)) else f"C{self.id}"
+        self.channel = max(0, min(15, channel))
         self._compile(expr)
 
     def _compile(self, expr):
@@ -141,6 +161,7 @@ class GraphWidget(Widget):
         self.play = True
         self.beats_per_measure = 4
         self.dot_xs = np.linspace(CART_X_MIN, CART_X_MAX, 8)
+        self.user_params = {}
         Clock.schedule_interval(self._update, 1/60.0)
 
     def _pad(self):
@@ -174,7 +195,22 @@ class GraphWidget(Widget):
             if isinstance(c.name, str) and c.name.isidentifier() and c.name not in safe:
                 if c.name not in ctx:
                     ctx[c.name] = ctx.get(f"C{c.id}")
+        ctx.update(self.user_params)
         return ctx
+
+    def _scan_params(self):
+        names = set()
+        for c in self.curves:
+            for token in re.findall(r'\b[a-zA-Z_]\w*\b', c.expr):
+                if token not in safe and token not in ('x', 't', 'C'):
+                    names.add(token)
+        for c in self.curves:
+            for token in re.findall(r'\b[a-zA-Z_]\w*\b', c.name):
+                if token not in safe and token not in ('x', 't', 'C'):
+                    names.add(token)
+        for n in names:
+            if n not in self.user_params:
+                self.user_params[n] = 50.0
 
     def _update(self, dt):
         if self.play:
@@ -289,7 +325,14 @@ class MainScreen(BoxLayout):
 
         ctrl_box = BoxLayout(orientation="vertical", size_hint_y=0.28, spacing=6)
         top_row = BoxLayout(size_hint_y=None, height=36, spacing=6)
-        self.new_expr_input = TextInput(text="10*sin(x*2 - t)", multiline=False, size_hint_x=0.5,
+        self.preset_spinner = Spinner(text="presets", values=[p[0] for p in PRESETS],
+                                       background_color=(0.05,0.08,0.15,1), color=NEON_CYAN,
+                                       size_hint_x=None, width=110)
+        self.preset_spinner.bind(text=self._apply_preset)
+        rnd_btn = Button(text="RND", size_hint_x=None, width=44,
+                         background_normal="", background_color=(0.3,0.1,0.3,1), color=NEON_YELLOW, bold=True)
+        rnd_btn.bind(on_release=lambda *_: self.new_expr_input.__setattr__('text', self._random_expr()))
+        self.new_expr_input = TextInput(text="50*sin(x - 4*t)", multiline=False, size_hint_x=0.5,
                                         background_color=(0.05,0.08,0.15,1), foreground_color=TEXT_COLOR,
                                         cursor_color=NEON_CYAN)
         add_btn = Button(text="+ CURVE", size_hint_x=0.15, background_normal="",
@@ -301,11 +344,12 @@ class MainScreen(BoxLayout):
         self.play_btn = ToggleButton(text="PLAY", size_hint_x=None, width=80, state="down",
                                      background_normal="", background_color=(0.1,0.2,0.4,1), color=NEON_YELLOW)
         self.play_btn.bind(on_release=self.toggle_play)
+        top_row.add_widget(self.preset_spinner); top_row.add_widget(rnd_btn)
         top_row.add_widget(self.new_expr_input); top_row.add_widget(add_btn)
         top_row.add_widget(self.polar_btn); top_row.add_widget(self.play_btn)
         ctrl_box.add_widget(top_row)
 
-        self.curve_grid = GridLayout(cols=4, size_hint_y=None, spacing=6, padding=[0,4])
+        self.curve_grid = GridLayout(cols=5, size_hint_y=None, spacing=6, padding=[0,4])
         self.curve_grid.bind(minimum_height=self.curve_grid.setter("height"))
         sv = ScrollView()
         sv.add_widget(self.curve_grid)
@@ -372,7 +416,7 @@ class MainScreen(BoxLayout):
         right.add_widget(pg)
         map_box = BoxLayout(size_hint_y=None, height=36)
         map_box.add_widget(Label(text="Map:", color=TEXT_COLOR))
-        self.map_spinner = Spinner(text="Average", values=("Average","Sum","Max","Curve0/Curve1 rhythm"),
+        self.map_spinner = Spinner(text="Average", values=("Average","Sum","Max","Curve0/Curve1 rhythm","Multi"),
                                    background_color=(0.05,0.08,0.15,1), color=NEON_CYAN)
         self.map_spinner.bind(text=lambda *_: self.schedule_generate())
         map_box.add_widget(self.map_spinner)
@@ -382,11 +426,24 @@ class MainScreen(BoxLayout):
         gen_btn = Button(text="GENERATE", background_normal="", background_color=(0.1,0.3,0.5,1),
                          color=NEON_CYAN, bold=True)
         gen_btn.bind(on_release=lambda *_: self.generate())
+        self.play_seq_btn = Button(text="PLAY SEQ", background_normal="",
+                                    background_color=(0.1,0.5,0.2,1), color=NEON_YELLOW, bold=True)
+        self.play_seq_btn.bind(on_release=self._toggle_play_sequence)
+        self.port_spinner = Spinner(text="loopMIDI Port", values=[],
+                                     background_color=(0.05,0.08,0.15,1), color=NEON_CYAN,
+                                     size_hint_x=None, width=130)
+        self.port_spinner.bind(text=lambda s, v: setattr(self, '_midi_port_name', v))
+        save_btn = Button(text="SAVE", background_normal="", background_color=(0.1,0.3,0.1,1), color=NEON_CYAN, size_hint_x=None, width=50)
+        save_btn.bind(on_release=self._save_patch)
+        load_btn = Button(text="LOAD", background_normal="", background_color=(0.3,0.1,0.1,1), color=NEON_CYAN, size_hint_x=None, width=50)
+        load_btn.bind(on_release=self._load_patch)
         csv_btn = Button(text="CSV", background_normal="", background_color=(0.1,0.2,0.4,1), color=NEON_CYAN)
         csv_btn.bind(on_release=lambda *_: self.export_csv())
         midi_btn = Button(text="MIDI", background_normal="", background_color=(0.1,0.2,0.4,1), color=NEON_PINK)
         midi_btn.bind(on_release=lambda *_: self.export_midi())
-        ctl.add_widget(gen_btn); ctl.add_widget(csv_btn); ctl.add_widget(midi_btn)
+        ctl.add_widget(gen_btn); ctl.add_widget(self.play_seq_btn)
+        ctl.add_widget(self.port_spinner); ctl.add_widget(save_btn); ctl.add_widget(load_btn)
+        ctl.add_widget(csv_btn); ctl.add_widget(midi_btn)
         right.add_widget(ctl)
 
         right.add_widget(Label(text="[ SEQUENCE ]", color=NEON_CYAN, size_hint_y=None, height=20, bold=True))
@@ -397,8 +454,15 @@ class MainScreen(BoxLayout):
         right.add_widget(seq_sv)
 
         right.add_widget(Label(text="[ PIANO ROLL ]", color=NEON_CYAN, size_hint_y=None, height=20, bold=True))
-        self.roll = Widget(size_hint_y=0.45)
+        self.roll = Widget(size_hint_y=0.35)
         right.add_widget(self.roll)
+
+        self.params_box = BoxLayout(orientation="vertical", size_hint_y=None, spacing=4)
+        self.params_box.bind(minimum_height=self.params_box.setter("height"))
+        params_label = Label(text="[ PARAMS ]", color=NEON_PINK, size_hint_y=None, height=18, bold=True)
+        self.params_sv = ScrollView(size_hint_y=0.18, do_scroll_x=False)
+        self.params_sv.add_widget(self.params_box)
+        right.add_widget(params_label); right.add_widget(self.params_sv)
 
         self.add_widget(left); self.add_widget(right)
 
@@ -411,7 +475,13 @@ class MainScreen(BoxLayout):
 
         self.sequence = []
         self._pending_gen = None
+        self._playback_thread = None
+        self._stop_playback = False
+        self._midi_port_name = None
         self._refresh_curve_list()
+        self.graph._scan_params()
+        self._refresh_params()
+        Clock.schedule_once(lambda dt: self._refresh_midi_ports(), 0.5)
         Clock.schedule_once(lambda dt: self.generate(), 0.12)
         Clock.schedule_interval(self._update_roll, 1/30.0)
 
@@ -429,14 +499,40 @@ class MainScreen(BoxLayout):
         self.graph.curves.append(c)
         self.new_expr_input.text = ""
         self._refresh_curve_list()
+        self.graph._scan_params()
+        self._refresh_params()
         self.schedule_generate()
+
+    def _apply_preset(self, spinner, text):
+        for name, expr in PRESETS:
+            if name == text:
+                self.new_expr_input.text = expr
+                break
+        spinner.text = "presets"
+
+    @staticmethod
+    def _random_expr():
+        amp = random.choice([20, 30, 40, 50, 60, 80, 127])
+        freq = random.uniform(0.3, 3.0)
+        shift = random.uniform(0.5, 5.0)
+        fns = [
+            f"{amp}*sin(x*{freq:.2f} - {shift:.2f}*t)",
+            f"{amp}*cos(x*{freq:.2f} + {shift:.2f}*t)",
+            f"{amp}*sin(x*{freq:.2f}) * cos({shift:.2f}*t)",
+            f"{amp}*sin(x*{freq:.2f} - {shift:.2f}*t) + {int(amp*0.6)}*cos(x*{random.uniform(0.5,2):.2f} + {random.uniform(0.5,3):.2f}*t)",
+            f"{amp}*sin(x*{freq:.2f} - {shift:.2f}*t) * exp(-abs(x)/{int(random.uniform(6,20))})",
+            f"{int(amp*0.5)}*sin(x*{freq:.2f}) + {int(amp*0.5)}*sin((x - 32)*{random.uniform(0.5,1.5):.2f})",
+            f"sum({int(amp*0.4)}*sin((i+1)*x*{freq:.2f} - ({shift:.1f}-i)*t) for i in range({random.randint(2,4)}))",
+            f"{amp}*sin(x*{freq:.2f} - {shift:.2f}*t + {int(random.uniform(5,20))}*sin(x*{random.uniform(0.2,0.8):.2f} - {random.uniform(0.5,2):.2f}*t))",
+        ]
+        return random.choice(fns)
 
     def _refresh_curve_list(self):
         self.curve_grid.clear_widgets()
         for idx, c in enumerate(self.graph.curves):
-            sw = Button(text=str(c.id), size_hint_y=None, height=30, size_hint_x=None, width=36,
+            sw = Button(text=str(c.id), size_hint_y=None, height=30, size_hint_x=None, width=30,
                         background_normal="", background_color=c.color)
-            name_in = TextInput(text=c.name, multiline=False, size_hint_y=None, height=30, size_hint_x=None, width=90,
+            name_in = TextInput(text=c.name, multiline=False, size_hint_y=None, height=30, size_hint_x=None, width=80,
                                 background_color=(0.05,0.08,0.15,1), foreground_color=TEXT_COLOR, cursor_color=NEON_CYAN)
             name_in.bind(on_text_validate=lambda inst, i=idx: self._update_curve_name(i, inst.text))
             name_in.bind(focus=lambda inst, focused, i=idx: (not focused) and self._update_curve_name(i, inst.text))
@@ -444,17 +540,23 @@ class MainScreen(BoxLayout):
                                 background_color=(0.05,0.08,0.15,1), foreground_color=TEXT_COLOR, cursor_color=NEON_CYAN)
             expr_in.bind(on_text_validate=lambda inst, i=idx: self._update_curve_expr(i, inst.text))
             expr_in.bind(focus=lambda inst, focused, i=idx: (not focused) and self._update_curve_expr(i, inst.text))
-            rm = Button(text="X", size_hint_y=None, height=30, size_hint_x=None, width=36,
+            ch_sp = Spinner(text=f"ch{c.channel}", values=[f"ch{i}" for i in range(16)],
+                            size_hint_y=None, height=30, size_hint_x=None, width=50,
+                            background_color=(0.05,0.08,0.15,1), color=NEON_PINK)
+            ch_sp.bind(text=lambda sp, v, i=idx: setattr(self.graph.curves[i], 'channel', int(v.replace('ch',''))))
+            rm = Button(text="X", size_hint_y=None, height=30, size_hint_x=None, width=30,
                         background_normal="", background_color=(0.3,0.05,0.05,1), color=ERROR_RED)
             rm.bind(on_release=lambda _, i=idx: self._remove_curve(i))
             self.curve_grid.add_widget(sw); self.curve_grid.add_widget(name_in)
-            self.curve_grid.add_widget(expr_in); self.curve_grid.add_widget(rm)
+            self.curve_grid.add_widget(expr_in); self.curve_grid.add_widget(ch_sp); self.curve_grid.add_widget(rm)
 
     def _update_curve_expr(self, idx, text):
         if not (0 <= idx < len(self.graph.curves)): return
         new = text.strip()
         if not new: return
         self.graph.curves[idx].set_expr(new, self.graph.curves)
+        self.graph._scan_params()
+        self._refresh_params()
         self.schedule_generate()
 
     def _update_curve_name(self, idx, text):
@@ -471,6 +573,8 @@ class MainScreen(BoxLayout):
         for c in self.graph.curves:
             c.set_expr(c.expr, self.graph.curves)
         self._refresh_curve_list()
+        self.graph._scan_params()
+        self._refresh_params()
         self.schedule_generate()
 
     def _remove_curve(self, idx):
@@ -479,6 +583,8 @@ class MainScreen(BoxLayout):
             self._refresh_curve_list()
             for c in self.graph.curves:
                 c.set_expr(c.expr, self.graph.curves)
+            self.graph._scan_params()
+            self._refresh_params()
             self.schedule_generate()
 
     def _bpm_changed(self, *_):
@@ -498,6 +604,17 @@ class MainScreen(BoxLayout):
 
     def toggle_play(self, *_):
         self.graph.play = (self.play_btn.state == "down")
+
+    def _refresh_midi_ports(self):
+        try:
+            import mido
+            ports = mido.get_output_names()
+            self.port_spinner.values = ports if ports else ["(no ports)"]
+            if ports and not self._midi_port_name:
+                self._midi_port_name = ports[0]
+                self.port_spinner.text = ports[0]
+        except:
+            self.port_spinner.values = ["(install mido)"]
 
     def schedule_generate(self, delay=0.15):
         if getattr(self, "_pending_gen", None) is not None:
@@ -525,31 +642,48 @@ class MainScreen(BoxLayout):
         t = self.graph.beat_time
         ctx = self.graph._build_curve_context()
         seq = []
-        for i, x in enumerate(xs):
-            if random.random() > density: continue
-            swing_offset = (swing * step_dur) if (i % 2 == 1) else 0.0
-            if mapping == "Average":
-                y = sum([c.eval(x, t, ctx) for c in self.graph.curves]) / max(1, len(self.graph.curves))
-            elif mapping == "Sum":
-                y = sum([c.eval(x, t, ctx) for c in self.graph.curves])
-            elif mapping == "Max":
-                y = max([c.eval(x, t, ctx) for c in self.graph.curves]) if self.graph.curves else 0
-            else:
-                y = self.graph.curves[0].eval(x, t, ctx) if len(self.graph.curves) > 0 else 0
-            yn = (y - CART_Y_MIN) / float(CART_Y_MAX - CART_Y_MIN)
-            yn = clamp(yn, 0.0, 1.0)
-            midi_f = min_m + yn * (max_m - min_m)
-            midi = int(round(midi_f))
-            vel = int(clamp(30 + 100 * abs((y - (CART_Y_MIN + CART_Y_MAX)/2) / (CART_Y_MAX - CART_Y_MIN)), 1, 127))
-            dur = max(0.02, step_dur * (0.25 + 0.75 * yn))
-            if mapping == "Curve0/Curve1 rhythm" and len(self.graph.curves) > 1:
-                r = self.graph.curves[1].eval(x, t, ctx)
-                rn = clamp((r - CART_Y_MIN) / (CART_Y_MAX - CART_Y_MIN), 0, 1)
-                dur = max(0.02, step_dur * (0.1 + rn * 1.5))
-            if quantize and scale_name in SCALES:
-                midi = quantize_midi(midi, SCALES[scale_name])
-            time_abs = i * step_dur + swing_offset
-            seq.append({"time": round(time_abs, 4), "note": int(midi), "dur": round(dur, 4), "vel": int(vel), "step": i})
+        if mapping == "Multi":
+            for i, x in enumerate(xs):
+                if random.random() > density: continue
+                swing_offset = (swing * step_dur) if (i % 2 == 1) else 0.0
+                time_abs = i * step_dur + swing_offset
+                for curve in self.graph.curves:
+                    y = curve.eval(x, t, ctx)
+                    yn = (y - CART_Y_MIN) / float(CART_Y_MAX - CART_Y_MIN)
+                    yn = clamp(yn, 0.0, 1.0)
+                    midi_f = min_m + yn * (max_m - min_m)
+                    midi = int(round(midi_f))
+                    vel = int(clamp(30 + 100 * abs((y - (CART_Y_MIN + CART_Y_MAX)/2) / (CART_Y_MAX - CART_Y_MIN)), 1, 127))
+                    dur = max(0.02, step_dur * (0.25 + 0.75 * yn))
+                    if quantize and scale_name in SCALES:
+                        midi = quantize_midi(midi, SCALES[scale_name])
+                    seq.append({"time": round(time_abs, 4), "note": int(midi), "dur": round(dur, 4), "vel": int(vel), "step": i, "ch": curve.channel})
+        else:
+            for i, x in enumerate(xs):
+                if random.random() > density: continue
+                swing_offset = (swing * step_dur) if (i % 2 == 1) else 0.0
+                if mapping == "Average":
+                    y = sum([c.eval(x, t, ctx) for c in self.graph.curves]) / max(1, len(self.graph.curves))
+                elif mapping == "Sum":
+                    y = sum([c.eval(x, t, ctx) for c in self.graph.curves])
+                elif mapping == "Max":
+                    y = max([c.eval(x, t, ctx) for c in self.graph.curves]) if self.graph.curves else 0
+                else:
+                    y = self.graph.curves[0].eval(x, t, ctx) if len(self.graph.curves) > 0 else 0
+                yn = (y - CART_Y_MIN) / float(CART_Y_MAX - CART_Y_MIN)
+                yn = clamp(yn, 0.0, 1.0)
+                midi_f = min_m + yn * (max_m - min_m)
+                midi = int(round(midi_f))
+                vel = int(clamp(30 + 100 * abs((y - (CART_Y_MIN + CART_Y_MAX)/2) / (CART_Y_MAX - CART_Y_MIN)), 1, 127))
+                dur = max(0.02, step_dur * (0.25 + 0.75 * yn))
+                if mapping == "Curve0/Curve1 rhythm" and len(self.graph.curves) > 1:
+                    r = self.graph.curves[1].eval(x, t, ctx)
+                    rn = clamp((r - CART_Y_MIN) / (CART_Y_MAX - CART_Y_MIN), 0, 1)
+                    dur = max(0.02, step_dur * (0.1 + rn * 1.5))
+                if quantize and scale_name in SCALES:
+                    midi = quantize_midi(midi, SCALES[scale_name])
+                time_abs = i * step_dur + swing_offset
+                seq.append({"time": round(time_abs, 4), "note": int(midi), "dur": round(dur, 4), "vel": int(vel), "step": i, "ch": 0})
         seq.sort(key=lambda e: e["time"])
         self.sequence = seq
         self._refresh_sequence_view()
@@ -626,20 +760,211 @@ class MainScreen(BoxLayout):
         for e in self.sequence:
             start_tick = int(e["time"] * ppq * (bpm / 60.0))
             length_tick = int(e["dur"] * ppq * (bpm / 60.0))
-            events.append(("on", start_tick, e["note"], e["vel"]))
-            events.append(("off", start_tick + length_tick, e["note"], 0))
+            ch = e.get("ch", 0)
+            events.append(("on", start_tick, e["note"], e["vel"], ch))
+            events.append(("off", start_tick + length_tick, e["note"], 0, ch))
         events.sort(key=lambda a: a[1])
         last = 0
         for ev in events:
-            typ, tick, note, vel = ev
+            typ, tick, note, vel, ch = ev
             dt = tick - last; last = tick
             if typ == "on":
-                track.append(mido.Message('note_on', note=note, velocity=vel, time=dt))
+                track.append(mido.Message('note_on', note=note, velocity=vel, time=dt, channel=ch))
             else:
-                track.append(mido.Message('note_off', note=note, velocity=vel, time=dt))
+                track.append(mido.Message('note_off', note=note, velocity=vel, time=dt, channel=ch))
         fname = f"sequence_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mid"
         mid.save(fname)
         self._popup(f"MIDI exported: {fname}")
+
+    def _toggle_play_sequence(self, *_):
+        if self._playback_thread and self._playback_thread.is_alive():
+            self._stop_playback = True
+            self.play_seq_btn.text = "PLAY SEQ"
+            self.play_seq_btn.background_color = (0.1,0.5,0.2,1)
+        else:
+            if not getattr(self, "sequence", []):
+                self._popup("Generate a sequence first.")
+                return
+            self._stop_playback = False
+            self.play_seq_btn.text = "STOP"
+            self.play_seq_btn.background_color = (0.5,0.1,0.1,1)
+            self._playback_thread = threading.Thread(target=self._play_sequence, daemon=True)
+            self._playback_thread.start()
+
+    def _play_sequence(self):
+        try: import mido
+        except:
+            self._popup("Install mido: pip install mido")
+            return
+        seq = getattr(self, "sequence", [])
+        if not seq: return
+        bpm = float(self.bpm_in.text) if self.bpm_in.text else 60.0
+        try:
+            ports = mido.get_output_names()
+            chosen = self._midi_port_name or (ports[0] if ports else None)
+            if not chosen:
+                self._popup("No MIDI output ports found. Run loopMIDI first.")
+                return
+            outport = mido.open_output(chosen)
+        except Exception as ex:
+            self._popup(f"MIDI port error: {ex}")
+            return
+        t0 = time.time()
+        active_notes = {}
+        try:
+            for i, e in enumerate(seq):
+                if self._stop_playback:
+                    break
+                now = time.time() - t0
+                wait = e["time"] - now
+                if wait > 0:
+                    time.sleep(wait)
+                if self._stop_playback:
+                    break
+                ch = e.get("ch", 0)
+                outport.send(mido.Message('note_on', note=e["note"], velocity=e["vel"], channel=ch))
+                active_notes[(e["note"], ch)] = time.time()
+            # wait for last notes to finish
+            if not self._stop_playback and seq:
+                max_dur = max(e["time"] + e["dur"] for e in seq)
+                remain = max_dur - (time.time() - t0)
+                if remain > 0:
+                    time.sleep(remain)
+            # all note_off
+            for e in seq:
+                ch = e.get("ch", 0)
+                outport.send(mido.Message('note_off', note=e["note"], velocity=0, channel=ch))
+        finally:
+            outport.close()
+            Clock.schedule_once(lambda dt: self._reset_play_btn(), 0)
+
+    def _send_note_off(self, port, note, ch=0):
+        try:
+            if not self._stop_playback:
+                port.send(mido.Message('note_off', note=note, velocity=0, channel=ch))
+        except: pass
+
+    def _reset_play_btn(self):
+        self.play_seq_btn.text = "PLAY SEQ"
+        self.play_seq_btn.background_color = (0.1,0.5,0.2,1)
+
+    def _save_patch(self, *_):
+        from kivy.uix.textinput import TextInput
+        from kivy.uix.popup import Popup
+        content = BoxLayout(orientation="vertical", spacing=10, padding=10)
+        inp = TextInput(text="my_patch", multiline=False,
+                        background_color=(0.05,0.08,0.15,1), foreground_color=TEXT_COLOR, cursor_color=NEON_CYAN)
+        content.add_widget(inp)
+        btn_box = BoxLayout(size_hint_y=None, height=36, spacing=6)
+        def do_save(_):
+            name = inp.text.strip()
+            if not name:
+                return
+            os.makedirs("patches", exist_ok=True)
+            path = os.path.join("patches", name if name.endswith(".json") else name + ".json")
+            try:
+                data = {"curves": [{"expr": c.expr, "name": c.name, "color": list(c.color), "channel": c.channel}
+                                   for c in self.graph.curves],
+                        "params": dict(self.graph.user_params),
+                        "polar": self.graph.polar_mode,
+                        "bpm": self.bpm_in.text, "beats": self.beats_in.text,
+                        "subdiv": self.subdiv_in.text, "density": self.density_in.text,
+                        "swing": self.swing_in.text, "map": self.map_spinner.text,
+                        "range": [self.graph.range_n, self.graph.range_p]}
+                with open(path, "w") as f:
+                    json.dump(data, f, indent=2)
+                popup.dismiss()
+                self._popup(f"Saved: {path}")
+            except Exception as ex:
+                self._popup(f"Save failed: {ex}")
+        save_btn = Button(text="SAVE", background_normal="", background_color=(0.1,0.3,0.1,1), color=NEON_CYAN, bold=True)
+        save_btn.bind(on_release=do_save)
+        cancel_btn = Button(text="CANCEL", background_normal="", background_color=(0.3,0.1,0.1,1), color=NEON_CYAN, bold=True)
+        cancel_btn.bind(on_release=lambda *_: popup.dismiss())
+        btn_box.add_widget(save_btn); btn_box.add_widget(cancel_btn)
+        content.add_widget(btn_box)
+        popup = Popup(title="SAVE PATCH", content=content, size_hint=(None,None), size=(400,180),
+                      background_color=(0.05,0.08,0.15,1))
+        popup.open()
+
+    def _load_patch(self, *_):
+        from kivy.uix.popup import Popup
+        os.makedirs("patches", exist_ok=True)
+        files = sorted([f for f in os.listdir("patches") if f.endswith(".json")])
+        if not files:
+            self._popup("No patches in patches/")
+            return
+        content = BoxLayout(orientation="vertical", spacing=10, padding=10)
+        spinner = Spinner(text=files[0], values=files, size_hint_y=None, height=36,
+                          background_color=(0.05,0.08,0.15,1), color=NEON_CYAN)
+        content.add_widget(spinner)
+        btn_box = BoxLayout(size_hint_y=None, height=36, spacing=6)
+        def do_load(_):
+            path = os.path.join("patches", spinner.text)
+            try:
+                with open(path) as f:
+                    data = json.load(f)
+                self.graph.curves.clear()
+                for cd in data.get("curves", []):
+                    c = Curve(id=len(self.graph.curves)+1, expr=cd["expr"], name=cd.get("name",""),
+                              color=[max(0,min(1,v)) for v in cd.get("color",[0.1,0.6,1,1])],
+                              channel=cd.get("channel", 0))
+                    c.set_expr(c.expr, self.graph.curves)
+                    self.graph.curves.append(c)
+                if "polar" in data:
+                    self.graph.polar_mode = data["polar"]
+                    self.polar_btn.state = "down" if data["polar"] else "normal"
+                if "bpm" in data: self.bpm_in.text = data["bpm"]
+                if "beats" in data: self.beats_in.text = data["beats"]
+                if "subdiv" in data: self.subdiv_in.text = data["subdiv"]
+                if "density" in data: self.density_in.text = data["density"]
+                if "swing" in data: self.swing_in.text = data["swing"]
+                if "map" in data: self.map_spinner.text = data["map"]
+                if "range" in data:
+                    self.graph.range_n, self.graph.range_p = data["range"]
+                    self.graph.range_p = max(1, self.graph.range_p)
+                self.graph.user_params = dict(data.get("params", {}))
+                self._refresh_curve_list()
+                self.graph._scan_params()
+                self._refresh_params()
+                self.schedule_generate()
+                popup.dismiss()
+                self._popup(f"Loaded: {path}")
+            except Exception as ex:
+                self._popup(f"Load failed: {ex}")
+        load_btn = Button(text="LOAD", background_normal="", background_color=(0.1,0.3,0.1,1), color=NEON_CYAN, bold=True)
+        load_btn.bind(on_release=do_load)
+        cancel_btn = Button(text="CANCEL", background_normal="", background_color=(0.3,0.1,0.1,1), color=NEON_CYAN, bold=True)
+        cancel_btn.bind(on_release=lambda *_: popup.dismiss())
+        btn_box.add_widget(load_btn); btn_box.add_widget(cancel_btn)
+        content.add_widget(btn_box)
+        popup = Popup(title="LOAD PATCH", content=content, size_hint=(None,None), size=(400,180),
+                      background_color=(0.05,0.08,0.15,1))
+        popup.open()
+
+    def _refresh_params(self):
+        self.params_box.clear_widgets()
+        params = self.graph.user_params
+        if not params:
+            self.params_box.add_widget(Label(text="(none — type a name in expr)", size_hint_y=None, height=18,
+                                              color=TEXT_COLOR))
+            return
+        for name in sorted(params):
+            row = BoxLayout(size_hint_y=None, height=28, spacing=6)
+            lbl = Label(text=name, size_hint_x=0.2, color=NEON_PINK, bold=True)
+            val = Label(text=f"{params[name]:.1f}", size_hint_x=None, width=36, color=TEXT_COLOR)
+            sl = Slider(min=-100, max=100, value=params[name], size_hint_x=0.7,
+                        background_color=(0.05,0.08,0.15,1), cursor_color=NEON_CYAN)
+            def make_callback(n):
+                return lambda inst, v: self._on_param_change(n, v)
+            sl.bind(value=make_callback(name), )
+            sl.bind(value=lambda inst, v, lbl=val: setattr(lbl, 'text', f"{v:.1f}"))
+            row.add_widget(lbl); row.add_widget(sl); row.add_widget(val)
+            self.params_box.add_widget(row)
+
+    def _on_param_change(self, name, value):
+        self.graph.user_params[name] = value
+        self.schedule_generate()
 
     def _popup(self, msg):
         from kivy.uix.popup import Popup
