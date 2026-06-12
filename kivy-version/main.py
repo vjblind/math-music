@@ -67,6 +67,35 @@ SCALES = {
 
 def clamp(v,a,b): return max(a,min(b,v))
 
+AUTO_KEYWORDS = {
+    "build": "low + (high-low) * ((t % dur) / max(dur, 0.001))",
+    "sine": "low + (high-low) * (sin(t*freq*6.2832)*0.5+0.5)",
+    "pulse": "high if (t % (dur*2)) < dur else low",
+    "ease_in": "low + (high-low) * (1 - exp(-t*rate))",
+    "ease_out": "low + (high-low) * exp(-t*rate)",
+    "gate_on": "1 if (t % (period*2)) < period else 0",
+}
+
+def expand_auto(text):
+    if not text or not isinstance(text, str):
+        return None
+    t = text.strip()
+    m = re.match(r'^(\w+)\((.+)\)$', t)
+    if m:
+        kw, args_str = m.group(1), m.group(2)
+        if kw in AUTO_KEYWORDS:
+            args = [a.strip() for a in args_str.split(",")]
+            template = AUTO_KEYWORDS[kw]
+            result = template
+            for j, arg in enumerate(args):
+                result = result.replace(["low","high","dur","freq","rate","period"][j] if j < 6 else f"arg{j}", arg)
+            return result
+    try:
+        float(t)
+        return None
+    except ValueError:
+        return t
+
 def quantize_midi(note, scale):
     if scale == SCALES["Chromatic"]:
         return int(round(note))
@@ -101,7 +130,7 @@ def preprocess_expr(expr, curves):
 
 class Curve:
     _next_id = 0
-    def __init__(self, expr, color=None, name=None, channel=0):
+    def __init__(self, expr, color=None, name=None, channel=0, gate="1", vel="", step_ratio=1):
         self.id = Curve._next_id
         Curve._next_id += 1
         self.expr = expr
@@ -109,11 +138,26 @@ class Curve:
         self.phase_offset = random.random() * 0.5
         self.name = name if (name and isinstance(name, str)) else f"C{self.id}"
         self.channel = max(0, min(15, channel))
+        self.error = ""
+        self.gate = gate
+        self.vel = vel
+        self.step_ratio = step_ratio
         self._compile(expr)
+        try: self.gate_code = compile(gate, "<string>", "eval")
+        except: self.gate_code = compile("1", "<string>", "eval")
+        try: self.vel_code = compile(vel, "<string>", "eval") if vel else None
+        except: self.vel_code = None
 
     def _compile(self, expr):
-        try: self.code = compile(expr, "<string>", "eval")
-        except: self.code = compile("0", "<string>", "eval")
+        try:
+            self.code = compile(expr, "<string>", "eval")
+            self.error = ""
+        except SyntaxError as e:
+            self.code = compile("0", "<string>", "eval")
+            self.error = f"SyntaxError: {e.msg} at char {e.offset}"
+        except Exception as e:
+            self.code = compile("0", "<string>", "eval")
+            self.error = str(e)
 
     def set_expr(self, expr, curves_for_preproc=None):
         if curves_for_preproc is None:
@@ -139,6 +183,25 @@ class Curve:
                 return float(eval(self.code, {"x": x, "t": t, **safe}))
         except:
             return 0.0
+
+    def eval_vel(self, x, t=0.0, y=0.0, yn=0.5, ctx=None):
+        ns = {"x": x, "t": t, "y": y, "yn": yn, **safe}
+        if ctx: ns.update(ctx)
+        try:
+            if self.vel_code:
+                return int(clamp(float(eval(self.vel_code, ns)), 1, 127))
+            v = int(clamp(30 + 100 * abs((y - (CART_Y_MIN + CART_Y_MAX)/2) / (CART_Y_MAX - CART_Y_MIN)), 1, 127))
+            return v
+        except:
+            return 80
+
+    def eval_gate(self, x, t=0.0, step=0, ctx=None):
+        try:
+            ns = {"x": x, "t": t, "n": step, "i": step, **safe}
+            if ctx: ns.update(ctx)
+            return float(eval(self.gate_code, ns))
+        except:
+            return 1.0
 
 class BackgroundGrid(Widget):
     def __init__(self, **kwargs):
@@ -207,11 +270,11 @@ class GraphWidget(Widget):
         names = set()
         for c in self.curves:
             for token in re.findall(r'\b[a-zA-Z_]\w*\b', c.expr):
-                if token not in safe and token not in ('x', 't', 'z', 'C'):
+                if token not in safe and token not in ('x', 't', 'z', 'i', 'n', 'y', 'yn', 'C'):
                     names.add(token)
         for c in self.curves:
             for token in re.findall(r'\b[a-zA-Z_]\w*\b', c.name):
-                if token not in safe and token not in ('x', 't', 'z', 'C'):
+                if token not in safe and token not in ('x', 't', 'z', 'i', 'n', 'y', 'yn', 'C'):
                     names.add(token)
         for n in names:
             if n not in self.user_params:
@@ -259,6 +322,17 @@ class GraphWidget(Widget):
 
             for curve in self.curves:
                 if not self.is_polar:
+                    # ghost curve at z=0 when z is active
+                    if abs(self.z_value) > 0.5:
+                        ctx0 = {k: v for k, v in ctx.items()}
+                        ctx0["z"] = 0.0
+                        ghost_pts = []
+                        for x in np.linspace(CART_X_MIN, CART_X_MAX, RESOLUTION):
+                            y = curve.eval(x, t, ctx0)
+                            ghost_pts.extend(self._map_cart(x, y))
+                        Color(*curve.color[:3], 0.2)
+                        if ghost_pts:
+                            Line(points=ghost_pts, width=0.8)
                     xs = np.linspace(CART_X_MIN, CART_X_MAX, RESOLUTION)
                     pts = []
                     for x in xs:
@@ -340,6 +414,7 @@ class MainScreen(BoxLayout):
         self.new_expr_input = TextInput(text="50*sin(x - 4*t)", multiline=False, size_hint_x=0.5,
                                         background_color=(0.05,0.08,0.15,1), foreground_color=TEXT_COLOR,
                                         cursor_color=NEON_CYAN)
+        self.new_expr_input.bind(text=self._validate_expr_input)
         add_btn = Button(text="+ CURVE", size_hint_x=0.15, background_normal="",
                          background_color=(0.1,0.2,0.4,1), color=NEON_CYAN, bold=True)
         add_btn.bind(on_release=self._add_curve_from_input)
@@ -354,7 +429,7 @@ class MainScreen(BoxLayout):
         top_row.add_widget(self.polar_btn); top_row.add_widget(self.play_btn)
         ctrl_box.add_widget(top_row)
 
-        self.curve_grid = GridLayout(cols=5, size_hint_y=None, spacing=6, padding=[0,4])
+        self.curve_grid = GridLayout(cols=8, size_hint_y=None, spacing=4, padding=[0,4])
         self.curve_grid.bind(minimum_height=self.curve_grid.setter("height"))
         sv = ScrollView()
         sv.add_widget(self.curve_grid)
@@ -386,9 +461,15 @@ class MainScreen(BoxLayout):
         pg.add_widget(self.sub_sp)
 
         pg.add_widget(Label(text="Density", **lbl_style))
-        self.density = Slider(min=0, max=1, value=0.9, **sl_style)
+        density_box = BoxLayout(spacing=4)
+        self.density = Slider(min=0, max=1, value=0.9, size_hint_x=0.6, **sl_style)
         self.density.bind(value=lambda *_: self.schedule_generate())
-        pg.add_widget(self.density)
+        self.density_auto_in = TextInput(text="", multiline=False, size_hint_x=0.4,
+                                          background_color=(0.05,0.08,0.15,1), foreground_color=NEON_YELLOW,
+                                          cursor_color=NEON_CYAN, hint_text="auto")
+        self.density_auto_in.bind(on_text_validate=lambda *_: self.schedule_generate())
+        density_box.add_widget(self.density); density_box.add_widget(self.density_auto_in)
+        pg.add_widget(density_box)
 
         pg.add_widget(Label(text="Swing", **lbl_style))
         self.swing = Slider(min=0, max=0.5, value=0.0, **sl_style)
@@ -524,6 +605,14 @@ class MainScreen(BoxLayout):
                 break
         spinner.text = "presets"
 
+    def _validate_expr_input(self, inst, text):
+        try:
+            compile(text.strip() or "0", "<string>", "eval")
+            inst.foreground_color = TEXT_COLOR
+        except SyntaxError as e:
+            inst.foreground_color = ERROR_RED
+        except: pass
+
     @staticmethod
     def _random_expr():
         amp = random.choice([20, 30, 40, 50, 60, 80, 127])
@@ -544,25 +633,40 @@ class MainScreen(BoxLayout):
     def _refresh_curve_list(self):
         self.curve_grid.clear_widgets()
         for idx, c in enumerate(self.graph.curves):
-            sw = Button(text=str(c.id), size_hint_y=None, height=30, size_hint_x=None, width=30,
+            sw = Button(text=str(c.id), size_hint_y=None, height=28, size_hint_x=None, width=24,
                         background_normal="", background_color=c.color)
-            name_in = TextInput(text=c.name, multiline=False, size_hint_y=None, height=30, size_hint_x=None, width=80,
+            name_in = TextInput(text=c.name, multiline=False, size_hint_y=None, height=28, size_hint_x=None, width=60,
                                 background_color=(0.05,0.08,0.15,1), foreground_color=TEXT_COLOR, cursor_color=NEON_CYAN)
             name_in.bind(on_text_validate=lambda inst, i=idx: self._update_curve_name(i, inst.text))
             name_in.bind(focus=lambda inst, focused, i=idx: (not focused) and self._update_curve_name(i, inst.text))
-            expr_in = TextInput(text=c.expr, multiline=False, size_hint_y=None, height=30,
-                                background_color=(0.05,0.08,0.15,1), foreground_color=TEXT_COLOR, cursor_color=NEON_CYAN)
+            expr_fg = ERROR_RED if c.error else TEXT_COLOR
+            expr_in = TextInput(text=c.expr, multiline=False, size_hint_y=None, height=28,
+                                background_color=(0.05,0.08,0.15,1), foreground_color=expr_fg, cursor_color=NEON_CYAN)
             expr_in.bind(on_text_validate=lambda inst, i=idx: self._update_curve_expr(i, inst.text))
             expr_in.bind(focus=lambda inst, focused, i=idx: (not focused) and self._update_curve_expr(i, inst.text))
+            gate_in = TextInput(text=c.gate, multiline=False, size_hint_y=None, height=28, size_hint_x=None, width=36,
+                                background_color=(0.05,0.08,0.15,1), foreground_color=NEON_YELLOW, cursor_color=NEON_CYAN)
+            gate_in.bind(on_text_validate=lambda inst, i=idx: self._update_curve_gate(i, inst.text))
+            gate_in.bind(focus=lambda inst, focused, i=idx: (not focused) and self._update_curve_gate(i, inst.text))
+            vel_in = TextInput(text=c.vel, multiline=False, size_hint_y=None, height=28, size_hint_x=None, width=36,
+                               background_color=(0.05,0.08,0.15,1), foreground_color=NEON_PINK, cursor_color=NEON_CYAN)
+            vel_in.bind(on_text_validate=lambda inst, i=idx: self._update_curve_vel(i, inst.text))
+            vel_in.bind(focus=lambda inst, focused, i=idx: (not focused) and self._update_curve_vel(i, inst.text))
+            ratio_sp = Spinner(text=str(c.step_ratio), values=("1","2","3","4","6"),
+                               size_hint_y=None, height=28, size_hint_x=None, width=36,
+                               background_color=(0.05,0.08,0.15,1), color=NEON_CYAN)
+            ratio_sp.bind(text=lambda sp, v, i=idx: setattr(self.graph.curves[i], 'step_ratio', int(v)))
             ch_sp = Spinner(text=f"ch{c.channel}", values=[f"ch{i}" for i in range(16)],
-                            size_hint_y=None, height=30, size_hint_x=None, width=50,
+                            size_hint_y=None, height=28, size_hint_x=None, width=40,
                             background_color=(0.05,0.08,0.15,1), color=NEON_PINK)
             ch_sp.bind(text=lambda sp, v, i=idx: setattr(self.graph.curves[i], 'channel', int(v.replace('ch',''))))
-            rm = Button(text="X", size_hint_y=None, height=30, size_hint_x=None, width=30,
+            rm = Button(text="X", size_hint_y=None, height=28, size_hint_x=None, width=24,
                         background_normal="", background_color=(0.3,0.05,0.05,1), color=ERROR_RED)
             rm.bind(on_release=lambda _, i=idx: self._remove_curve(i))
             self.curve_grid.add_widget(sw); self.curve_grid.add_widget(name_in)
-            self.curve_grid.add_widget(expr_in); self.curve_grid.add_widget(ch_sp); self.curve_grid.add_widget(rm)
+            self.curve_grid.add_widget(expr_in); self.curve_grid.add_widget(gate_in)
+            self.curve_grid.add_widget(vel_in); self.curve_grid.add_widget(ratio_sp)
+            self.curve_grid.add_widget(ch_sp); self.curve_grid.add_widget(rm)
 
     def _update_curve_expr(self, idx, text):
         if not (0 <= idx < len(self.graph.curves)): return
@@ -571,6 +675,21 @@ class MainScreen(BoxLayout):
         self.graph.curves[idx].set_expr(new, self.graph.curves)
         self.graph._scan_params()
         self._refresh_params()
+        self.schedule_generate()
+
+    def _update_curve_gate(self, idx, text):
+        if not (0 <= idx < len(self.graph.curves)): return
+        self.graph.curves[idx].gate = text.strip()
+        try: self.graph.curves[idx].gate_code = compile(text.strip() or "1", "<string>", "eval")
+        except: self.graph.curves[idx].gate_code = compile("1", "<string>", "eval")
+        self.schedule_generate()
+
+    def _update_curve_vel(self, idx, text):
+        if not (0 <= idx < len(self.graph.curves)): return
+        v = text.strip()
+        self.graph.curves[idx].vel = v
+        try: self.graph.curves[idx].vel_code = compile(v, "<string>", "eval") if v else None
+        except: self.graph.curves[idx].vel_code = None
         self.schedule_generate()
 
     def _update_curve_name(self, idx, text):
@@ -643,11 +762,19 @@ class MainScreen(BoxLayout):
 
     def generate(self):
         self._pending_gen = None
-        try: bpm = float(self.bpm_in.text.strip())
+        bpm_raw = self.bpm_in.text.strip()
+        bpm_expr = expand_auto(bpm_raw)
+        try: bpm = float(eval(bpm_expr, {"t": 0, **safe})) if bpm_expr else float(bpm_raw)
         except: bpm = 60.0
         beats = int(self.beats_sp.text)
         subdiv = int(self.sub_sp.text)
-        density = float(self.density.value)
+        density_raw = self.density_auto_in.text.strip() if hasattr(self, 'density_auto_in') and self.density_auto_in.text.strip() else ""
+        density_expr = expand_auto(density_raw)
+        if density_expr:
+            try: density = float(clamp(eval(density_expr, {"t": 0, **safe}), 0, 1))
+            except: density = float(self.density.value)
+        else:
+            density = float(self.density.value)
         swing = float(self.swing.value)
         min_m = int(self.min_s.value); max_m = int(self.max_s.value)
         scale_name = self.scale_sp.text
@@ -661,25 +788,32 @@ class MainScreen(BoxLayout):
         t = self.graph.beat_time
         ctx = self.graph._build_curve_context()
         seq = []
+        def _density_at(i, t):
+            if density_expr:
+                try: return float(clamp(eval(density_expr, {"t": t, "i": i, **safe}), 0, 1))
+                except: return float(self.density.value)
+            return density
         if mapping == "Multi":
             for i, x in enumerate(xs):
-                if random.random() > density: continue
+                if random.random() > _density_at(i, t): continue
                 swing_offset = (swing * step_dur) if (i % 2 == 1) else 0.0
                 time_abs = i * step_dur + swing_offset
                 for curve in self.graph.curves:
+                    if curve.step_ratio > 1 and (i % curve.step_ratio) != 0: continue
+                    if curve.eval_gate(x, t, i, ctx) <= 0: continue
                     y = curve.eval(x, t, ctx)
                     yn = (y - CART_Y_MIN) / float(CART_Y_MAX - CART_Y_MIN)
                     yn = clamp(yn, 0.0, 1.0)
                     midi_f = min_m + yn * (max_m - min_m)
                     midi = int(round(midi_f))
-                    vel = int(clamp(30 + 100 * abs((y - (CART_Y_MIN + CART_Y_MAX)/2) / (CART_Y_MAX - CART_Y_MIN)), 1, 127))
+                    vel = curve.eval_vel(x, t, y, yn, ctx)
                     dur = max(0.02, step_dur * (0.25 + 0.75 * yn))
                     if quantize and scale_name in SCALES:
                         midi = quantize_midi(midi, SCALES[scale_name])
-                    seq.append({"time": round(time_abs, 4), "note": int(midi), "dur": round(dur, 4), "vel": int(vel), "step": i, "ch": curve.channel})
+                    seq.append({"time": round(time_abs, 4), "note": int(midi), "dur": round(dur, 4), "vel": int(vel), "step": i, "ch": curve.channel, "cid": curve.id})
         else:
             for i, x in enumerate(xs):
-                if random.random() > density: continue
+                if random.random() > _density_at(i, t): continue
                 swing_offset = (swing * step_dur) if (i % 2 == 1) else 0.0
                 if mapping == "Average":
                     y = sum([c.eval(x, t, ctx) for c in self.graph.curves]) / max(1, len(self.graph.curves))
@@ -702,7 +836,7 @@ class MainScreen(BoxLayout):
                 if quantize and scale_name in SCALES:
                     midi = quantize_midi(midi, SCALES[scale_name])
                 time_abs = i * step_dur + swing_offset
-                seq.append({"time": round(time_abs, 4), "note": int(midi), "dur": round(dur, 4), "vel": int(vel), "step": i, "ch": 0})
+                seq.append({"time": round(time_abs, 4), "note": int(midi), "dur": round(dur, 4), "vel": int(vel), "step": i, "ch": 0, "cid": 0})
         seq.sort(key=lambda e: e["time"])
         self.sequence = seq
         self._refresh_sequence_view()
@@ -733,6 +867,8 @@ class MainScreen(BoxLayout):
             h = self.roll.height; w = self.roll.width
             beat_len = 60.0 / max(1.0, self.graph.bpm)
             measure = self.graph.beats_per_measure * beat_len
+            cmap = {c.id: c.color for c in self.graph.curves}
+            cmap[0] = (0.2, 0.9, 1, 0.95)
             for ev in seq:
                 x_rel = (ev['time'] % measure) / measure
                 ex = self.roll.x + x_rel * w
@@ -740,7 +876,8 @@ class MainScreen(BoxLayout):
                 ey = self.roll.y + ny * h
                 ew = max(2, (ev['dur'] / measure) * w)
                 eh = max(4, 0.9 * h / max(1, (max_n - min_n)))
-                Color(0.2, 0.9, 1, 0.95)
+                col = cmap.get(ev.get("cid", 0), (0.2, 0.9, 1, 0.95))
+                Color(*col[:3], 0.85)
                 Rectangle(pos=(ex, ey), size=(ew, eh))
             phase = (self.graph.beat_time % measure) / measure
             Color(*NEON_YELLOW)
@@ -882,7 +1019,8 @@ class MainScreen(BoxLayout):
             os.makedirs("patches", exist_ok=True)
             path = os.path.join("patches", name if name.endswith(".json") else name + ".json")
             try:
-                data = {"curves": [{"expr": c.expr, "name": c.name, "color": list(c.color), "channel": c.channel}
+                data = {"curves": [{"expr": c.expr, "name": c.name, "color": list(c.color), "channel": c.channel,
+                                    "gate": c.gate, "vel": c.vel, "step_ratio": c.step_ratio}
                                    for c in self.graph.curves],
                         "params": dict(self.graph.user_params),
                         "polar": self.graph.polar_mode,
@@ -925,9 +1063,12 @@ class MainScreen(BoxLayout):
                     data = json.load(f)
                 self.graph.curves.clear()
                 for cd in data.get("curves", []):
-                    c = Curve(id=len(self.graph.curves)+1, expr=cd["expr"], name=cd.get("name",""),
+                    c = Curve(expr=cd["expr"], name=cd.get("name",""),
                               color=[max(0,min(1,v)) for v in cd.get("color",[0.1,0.6,1,1])],
-                              channel=cd.get("channel", 0))
+                              channel=cd.get("channel", 0),
+                              gate=cd.get("gate", "1"),
+                              vel=cd.get("vel", ""),
+                              step_ratio=cd.get("step_ratio", 1))
                     c.set_expr(c.expr, self.graph.curves)
                     self.graph.curves.append(c)
                 if "polar" in data:
