@@ -577,6 +577,7 @@ class MainScreen(BoxLayout):
         self.graph._scan_params()
         self._refresh_params()
         Clock.schedule_once(lambda dt: self._refresh_midi_ports(), 0.5)
+        Clock.schedule_interval(lambda dt: self._refresh_midi_ports(), 5.0)
         Clock.schedule_once(lambda dt: self.generate(), 0.12)
         Clock.schedule_interval(self._update_roll, 1/30.0)
 
@@ -754,7 +755,7 @@ class MainScreen(BoxLayout):
         except:
             self.port_spinner.values = ["(install mido)"]
 
-    def schedule_generate(self, delay=0.15):
+    def schedule_generate(self, delay=0.05):
         if getattr(self, "_pending_gen", None) is not None:
             try: Clock.unschedule(self._pending_gen)
             except: pass
