@@ -951,7 +951,7 @@ class MainScreen(BoxLayout):
     def _play_sequence(self):
         try: import mido
         except:
-            self._popup("Install mido: pip install mido")
+            Clock.schedule_once(lambda dt: self._popup("Install mido: pip install mido"), 0)
             return
         seq = getattr(self, "sequence", [])
         if not seq: return
@@ -960,11 +960,11 @@ class MainScreen(BoxLayout):
             ports = mido.get_output_names()
             chosen = self._midi_port_name or (ports[0] if ports else None)
             if not chosen:
-                self._popup("No MIDI output ports found. Run loopMIDI first.")
+                Clock.schedule_once(lambda dt: self._popup("No MIDI output ports found. Run loopMIDI first."), 0)
                 return
             outport = mido.open_output(chosen)
         except Exception as ex:
-            self._popup(f"MIDI port error: {ex}")
+            Clock.schedule_once(lambda dt: self._popup(f"MIDI port error: {ex}"), 0)
             return
         t0 = time.time()
         active_notes = {}
@@ -1114,8 +1114,7 @@ class MainScreen(BoxLayout):
             row = BoxLayout(size_hint_y=None, height=28, spacing=6)
             lbl = Label(text=name, size_hint_x=0.2, color=NEON_PINK, bold=True)
             val = Label(text=f"{params[name]:.1f}", size_hint_x=None, width=36, color=TEXT_COLOR)
-            sl = Slider(min=-100, max=100, value=params[name], size_hint_x=0.7,
-                        background_color=(0.05,0.08,0.15,1), cursor_color=NEON_CYAN)
+            sl = Slider(min=-100, max=100, value=params[name], size_hint_x=0.7)
             def make_callback(n):
                 return lambda inst, v: self._on_param_change(n, v)
             sl.bind(value=make_callback(name), )
