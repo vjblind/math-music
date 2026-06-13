@@ -229,6 +229,10 @@ class GraphWidget(Widget):
         self.dot_xs = np.linspace(CART_X_MIN, CART_X_MAX, 8)
         self.user_params = {}
         self.z_value = 0.0
+        self.curves_lock = threading.RLock()
+        self.live_step = 0
+        self.live_time = 0.0
+        self.live_active_notes = {}
         Clock.schedule_interval(self._update, 1/60.0)
 
     def _pad(self):
@@ -521,9 +525,9 @@ class MainScreen(BoxLayout):
         gen_btn = Button(text="GENERATE", background_normal="", background_color=(0.1,0.3,0.5,1),
                          color=NEON_CYAN, bold=True)
         gen_btn.bind(on_release=lambda *_: self.generate())
-        self.play_seq_btn = Button(text="PLAY SEQ", background_normal="",
+        self.play_seq_btn = Button(text="LIVE", background_normal="",
                                     background_color=(0.1,0.5,0.2,1), color=NEON_YELLOW, bold=True)
-        self.play_seq_btn.bind(on_release=self._toggle_play_sequence)
+        self.play_seq_btn.bind(on_release=self._toggle_live)
         self.port_spinner = Spinner(text="loopMIDI Port", values=[],
                                      background_color=(0.05,0.08,0.15,1), color=NEON_CYAN,
                                      size_hint_x=None, width=130)
@@ -570,8 +574,9 @@ class MainScreen(BoxLayout):
 
         self.sequence = []
         self._pending_gen = None
-        self._playback_thread = None
-        self._stop_playback = False
+        self._live_thread = None
+        self._live_running = False
+        self._live_paused = False
         self._midi_port_name = None
         self._refresh_curve_list()
         self.graph._scan_params()
@@ -592,7 +597,8 @@ class MainScreen(BoxLayout):
             while f"{base}_{i}" in existing: i += 1
             c.name = f"{base}_{i}"
         c.set_expr(c.expr, self.graph.curves + [c])
-        self.graph.curves.append(c)
+        with self.graph.curves_lock:
+            self.graph.curves.append(c)
         self.new_expr_input.text = ""
         self._refresh_curve_list()
         self.graph._scan_params()
@@ -713,7 +719,8 @@ class MainScreen(BoxLayout):
 
     def _remove_curve(self, idx):
         if 0 <= idx < len(self.graph.curves):
-            self.graph.curves.pop(idx)
+            with self.graph.curves_lock:
+                self.graph.curves.pop(idx)
             self._refresh_curve_list()
             for c in self.graph.curves:
                 c.set_expr(c.expr, self.graph.curves)
@@ -786,7 +793,7 @@ class MainScreen(BoxLayout):
         if total_steps <= 0: total_steps = 1
         step_dur = (60.0/bpm)/subdiv
         xs = np.linspace(CART_X_MIN, CART_X_MAX, total_steps, endpoint=False)
-        t = self.graph.beat_time
+        t = self.graph.live_time if self._live_running else self.graph.beat_time
         ctx = self.graph._build_curve_context()
         seq = []
         def _density_at(i, t):
@@ -880,129 +887,206 @@ class MainScreen(BoxLayout):
                 col = cmap.get(ev.get("cid", 0), (0.2, 0.9, 1, 0.95))
                 Color(*col[:3], 0.85)
                 Rectangle(pos=(ex, ey), size=(ew, eh))
-            phase = (self.graph.beat_time % measure) / measure
+            phase = ((self.graph.live_time if self._live_running else self.graph.beat_time) % measure) / measure
             Color(*NEON_YELLOW)
             Line(points=[self.roll.x + phase * w, self.roll.y, self.roll.x + phase * w, self.roll.top], width=1.6)
 
     def export_csv(self):
-        if not getattr(self, "sequence", []):
-            self._popup("No sequence; generate first.")
-            return
-        fname = f"sequence_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
         try:
+            if not getattr(self, "sequence", []):
+                self._popup("Generate a sequence first (click GEN).")
+                return
+            fname = f"sequence_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
             with open(fname, "w", newline="") as f:
                 w = csv.writer(f)
-                w.writerow(["time_s", "note", "dur_s", "vel", "step"])
+                w.writerow(["time_s", "note", "dur_s", "vel", "step", "ch"])
                 for e in self.sequence:
-                    w.writerow([e["time"], e["note"], e["dur"], e["vel"], e["step"]])
-            self._popup(f"Exported: {fname}")
+                    w.writerow([e["time"], e["note"], e["dur"], e["vel"], e["step"], e.get("ch", 0)])
+            self._popup(f"Exported: {os.path.abspath(fname)}")
         except Exception as ex:
-            self._popup(f"Export failed: {ex}")
+            self._popup(f"CSV export error: {ex}")
 
     def export_midi(self):
-        try: import mido
+        try:
+            import mido
         except:
             self._popup("Install mido: pip install mido")
             return
-        if not getattr(self, "sequence", []):
-            self._popup("No sequence; generate first.")
-            return
-        mid = mido.MidiFile()
-        track = mido.MidiTrack(); mid.tracks.append(track)
-        bpm = float(self.bpm_in.text) if self.bpm_in.text else 60.0
-        tempo = mido.bpm2tempo(bpm)
-        track.append(mido.MetaMessage('set_tempo', tempo=tempo))
-        ppq = mid.ticks_per_beat
-        events = []
-        for e in self.sequence:
-            start_tick = int(e["time"] * ppq * (bpm / 60.0))
-            length_tick = int(e["dur"] * ppq * (bpm / 60.0))
-            ch = e.get("ch", 0)
-            events.append(("on", start_tick, e["note"], e["vel"], ch))
-            events.append(("off", start_tick + length_tick, e["note"], 0, ch))
-        events.sort(key=lambda a: a[1])
-        last = 0
-        for ev in events:
-            typ, tick, note, vel, ch = ev
-            dt = tick - last; last = tick
-            if typ == "on":
-                track.append(mido.Message('note_on', note=note, velocity=vel, time=dt, channel=ch))
-            else:
-                track.append(mido.Message('note_off', note=note, velocity=vel, time=dt, channel=ch))
-        fname = f"sequence_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mid"
-        mid.save(fname)
-        self._popup(f"MIDI exported: {fname}")
+        try:
+            if not getattr(self, "sequence", []):
+                self._popup("Generate a sequence first (click GEN).")
+                return
+            mid = mido.MidiFile()
+            track = mido.MidiTrack(); mid.tracks.append(track)
+            bpm = float(self.bpm_in.text) if self.bpm_in.text else 60.0
+            tempo = mido.bpm2tempo(bpm)
+            track.append(mido.MetaMessage('set_tempo', tempo=tempo))
+            ppq = mid.ticks_per_beat
+            events = []
+            for e in self.sequence:
+                start_tick = int(e["time"] * ppq * (bpm / 60.0))
+                length_tick = int(e["dur"] * ppq * (bpm / 60.0))
+                ch = e.get("ch", 0)
+                events.append(("on", start_tick, e["note"], e["vel"], ch))
+                events.append(("off", start_tick + length_tick, e["note"], 0, ch))
+            events.sort(key=lambda a: a[1])
+            last = 0
+            for ev in events:
+                typ, tick, note, vel, ch = ev
+                dt = tick - last; last = tick
+                if typ == "on":
+                    track.append(mido.Message('note_on', note=note, velocity=vel, time=dt, channel=ch))
+                else:
+                    track.append(mido.Message('note_off', note=note, velocity=vel, time=dt, channel=ch))
+            fname = f"sequence_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mid"
+            mid.save(fname)
+            self._popup(f"MIDI exported: {os.path.abspath(fname)}")
+        except Exception as ex:
+            self._popup(f"MIDI export error: {ex}")
 
-    def _toggle_play_sequence(self, *_):
-        if self._playback_thread and self._playback_thread.is_alive():
-            self._stop_playback = True
-            self.play_seq_btn.text = "PLAY SEQ"
+    def _toggle_live(self, *_):
+        if self._live_thread and self._live_thread.is_alive():
+            self._live_running = False
+            self._all_notes_off()
+            self.play_seq_btn.text = "LIVE"
             self.play_seq_btn.background_color = (0.1,0.5,0.2,1)
         else:
-            if not getattr(self, "sequence", []):
-                self._popup("Generate a sequence first.")
+            if not self.graph.curves:
+                self._popup("Add at least one curve first.")
                 return
-            self._stop_playback = False
-            self.play_seq_btn.text = "STOP"
-            self.play_seq_btn.background_color = (0.5,0.1,0.1,1)
-            self._playback_thread = threading.Thread(target=self._play_sequence, daemon=True)
-            self._playback_thread.start()
-
-    def _play_sequence(self):
-        try: import mido
-        except:
-            Clock.schedule_once(lambda dt: self._popup("Install mido: pip install mido"), 0)
-            return
-        seq = getattr(self, "sequence", [])
-        if not seq: return
-        bpm = float(self.bpm_in.text) if self.bpm_in.text else 60.0
-        try:
+            try: import mido
+            except:
+                self._popup("Install mido: pip install mido")
+                return
             ports = mido.get_output_names()
             chosen = self._midi_port_name or (ports[0] if ports else None)
             if not chosen:
-                Clock.schedule_once(lambda dt: self._popup("No MIDI output ports found. Run loopMIDI first."), 0)
+                self._popup("No MIDI port found. Run loopMIDI first.")
                 return
-            outport = mido.open_output(chosen)
+            self._live_running = True
+            self._live_paused = False
+            self.graph.live_step = 0
+            self.graph.live_time = 0.0
+            self.graph.live_active_notes.clear()
+            self.play_seq_btn.text = "STOP"
+            self.play_seq_btn.background_color = (0.5,0.1,0.1,1)
+            self._live_thread = threading.Thread(target=self._run_live, args=(chosen,), daemon=True)
+            self._live_thread.start()
+
+    def _run_live(self, port_name):
+        import mido
+        try:
+            outport = mido.open_output(port_name)
         except Exception as ex:
             Clock.schedule_once(lambda dt: self._popup(f"MIDI port error: {ex}"), 0)
+            Clock.schedule_once(lambda dt: self._reset_live_btn(), 0)
             return
-        t0 = time.time()
-        active_notes = {}
         try:
-            for i, e in enumerate(seq):
-                if self._stop_playback:
-                    break
-                now = time.time() - t0
-                wait = e["time"] - now
-                if wait > 0:
-                    time.sleep(wait)
-                if self._stop_playback:
-                    break
-                ch = e.get("ch", 0)
-                outport.send(mido.Message('note_on', note=e["note"], velocity=e["vel"], channel=ch))
-                active_notes[(e["note"], ch)] = time.time()
-            # wait for last notes to finish
-            if not self._stop_playback and seq:
-                max_dur = max(e["time"] + e["dur"] for e in seq)
-                remain = max_dur - (time.time() - t0)
-                if remain > 0:
-                    time.sleep(remain)
-            # all note_off
-            for e in seq:
-                ch = e.get("ch", 0)
-                outport.send(mido.Message('note_off', note=e["note"], velocity=0, channel=ch))
+            step_start = time.time()
+            while self._live_running:
+                if self._live_paused:
+                    time.sleep(0.05)
+                    step_start = time.time()
+                    continue
+                bpm_raw = self.bpm_in.text.strip()
+                bpm_expr = expand_auto(bpm_raw)
+                try: bpm = float(eval(bpm_expr, {"t": self.graph.live_time, **safe})) if bpm_expr else float(bpm_raw)
+                except: bpm = 60.0
+                subdiv = int(self.sub_sp.text)
+                step_dur = (60.0 / max(bpm, 1)) / max(subdiv, 1)
+                step = self.graph.live_step
+                total_steps = int(self.beats_sp.text) * subdiv
+                x = CART_X_MIN + (step % max(total_steps, 1)) * (CART_X_MAX - CART_X_MIN) / max(total_steps, 1)
+                swing = float(self.swing.value)
+                swing_offset = (swing * step_dur) if (step % 2 == 1) else 0.0
+                t = self.graph.live_time + swing_offset
+                min_m = int(self.min_s.value); max_m = int(self.max_s.value)
+                quantize = bool(self.quant_cb.active); scale_name = self.scale_sp.text
+                density_raw = getattr(self, 'density_auto_in', None)
+                density_raw = density_raw.text.strip() if density_raw else ""
+                density_expr = expand_auto(density_raw)
+                density_val = float(self.density.value)
+                if density_expr:
+                    try: density_val = float(clamp(eval(density_expr, {"t": t, "i": step, **safe}), 0, 1))
+                    except: pass
+                if random.random() > density_val:
+                    self.graph.live_step += 1
+                    self.graph.live_time = step * step_dur
+                    with self.graph.curves_lock:
+                        self._send_off_expired(outport)
+                else:
+                    with self.graph.curves_lock:
+                        curves = list(self.graph.curves)
+                        ctx = self.graph._build_curve_context()
+                    for curve in curves:
+                        if curve.step_ratio > 1 and (step % curve.step_ratio) != 0:
+                            continue
+                        if curve.eval_gate(x, t, step, ctx) <= 0:
+                            continue
+                        y = curve.eval(x, t, ctx)
+                        yn = clamp((y - CART_Y_MIN) / (CART_Y_MAX - CART_Y_MIN), 0, 1)
+                        midi_f = min_m + yn * (max_m - min_m)
+                        midi = int(round(midi_f))
+                        vel = curve.eval_vel(x, t, y, yn, ctx)
+                        dur = max(0.02, step_dur * (0.25 + 0.75 * yn))
+                        if quantize and scale_name in SCALES:
+                            midi = quantize_midi(midi, SCALES[scale_name])
+                        try:
+                            outport.send(mido.Message('note_on', note=int(midi), velocity=int(vel), channel=curve.channel))
+                        except: pass
+                        with self.graph.curves_lock:
+                            self.graph.live_active_notes[(int(midi), curve.channel)] = t + dur
+                    self.graph.live_step += 1
+                    self.graph.live_time = step * step_dur
+                    with self.graph.curves_lock:
+                        self._send_off_expired(outport)
+                # drift-corrected sleep
+                step_start += step_dur
+                sleep_time = step_start - time.time()
+                if sleep_time > 0.001:
+                    time.sleep(sleep_time)
+                elif sleep_time < -step_dur:
+                    step_start = time.time()
         finally:
-            outport.close()
-            Clock.schedule_once(lambda dt: self._reset_play_btn(), 0)
+            self._all_notes_off_via(outport)
+            try: outport.close()
+            except: pass
+            Clock.schedule_once(lambda dt: self._reset_live_btn(), 0)
 
-    def _send_note_off(self, port, note, ch=0):
+    def _send_off_expired(self, outport):
+        now = self.graph.live_time
+        expired = [(n, ch) for (n, ch), end in self.graph.live_active_notes.items() if end <= now]
+        for n, ch in expired:
+            try:
+                outport.send(mido.Message('note_off', note=n, velocity=0, channel=ch))
+            except: pass
+            del self.graph.live_active_notes[(n, ch)]
+
+    def _all_notes_off(self):
         try:
-            if not self._stop_playback:
-                port.send(mido.Message('note_off', note=note, velocity=0, channel=ch))
+            import mido
+            ports = mido.get_output_names()
+            chosen = self._midi_port_name or (ports[0] if ports else None)
+            if not chosen: return
+            outport = mido.open_output(chosen)
+            with self.graph.curves_lock:
+                for n, ch in list(self.graph.live_active_notes.keys()):
+                    outport.send(mido.Message('note_off', note=n, velocity=0, channel=ch))
+                self.graph.live_active_notes.clear()
+            outport.close()
         except: pass
 
-    def _reset_play_btn(self):
-        self.play_seq_btn.text = "PLAY SEQ"
+    def _all_notes_off_via(self, outport):
+        with self.graph.curves_lock:
+            for n, ch in list(self.graph.live_active_notes.keys()):
+                try:
+                    outport.send(mido.Message('note_off', note=n, velocity=0, channel=ch))
+                except: pass
+            self.graph.live_active_notes.clear()
+
+    def _reset_live_btn(self):
+        self._live_running = False
+        self.play_seq_btn.text = "LIVE"
         self.play_seq_btn.background_color = (0.1,0.5,0.2,1)
 
     def _save_patch(self, *_):
@@ -1062,16 +1146,17 @@ class MainScreen(BoxLayout):
             try:
                 with open(path) as f:
                     data = json.load(f)
-                self.graph.curves.clear()
-                for cd in data.get("curves", []):
-                    c = Curve(expr=cd["expr"], name=cd.get("name",""),
-                              color=[max(0,min(1,v)) for v in cd.get("color",[0.1,0.6,1,1])],
-                              channel=cd.get("channel", 0),
-                              gate=cd.get("gate", "1"),
-                              vel=cd.get("vel", ""),
-                              step_ratio=cd.get("step_ratio", 1))
-                    c.set_expr(c.expr, self.graph.curves)
-                    self.graph.curves.append(c)
+                with self.graph.curves_lock:
+                    self.graph.curves.clear()
+                    for cd in data.get("curves", []):
+                        c = Curve(expr=cd["expr"], name=cd.get("name",""),
+                                  color=[max(0,min(1,v)) for v in cd.get("color",[0.1,0.6,1,1])],
+                                  channel=cd.get("channel", 0),
+                                  gate=cd.get("gate", "1"),
+                                  vel=cd.get("vel", ""),
+                                  step_ratio=cd.get("step_ratio", 1))
+                        c.set_expr(c.expr, self.graph.curves)
+                        self.graph.curves.append(c)
                 if "polar" in data:
                     self.graph.polar_mode = data["polar"]
                     self.polar_btn.state = "down" if data["polar"] else "normal"
@@ -1138,6 +1223,11 @@ class CurveArrangerApp(App):
     def build(self):
         self.title = "CURVE ARRANGER // CYBERPUNK"
         return MainScreen()
+
+    def on_stop(self):
+        if hasattr(self.root, '_live_running'):
+            self.root._live_running = False
+            self.root._all_notes_off()
 
 if __name__ == "__main__":
     CurveArrangerApp().run()
